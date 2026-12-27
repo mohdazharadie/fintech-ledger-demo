@@ -1,0 +1,394 @@
+name: Fintech Ledger CI/CD + ChangeGate
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      change_type:
+        description: 'Change type (normal / emergency)'
+        required: true
+        default: 'normal'
+        type: choice
+        options:
+          - normal
+          - emergency
+      emergency_reason:
+        description: 'Emergency justification (min 10 chars when emergency)'
+        required: false
+        default: ''
+        type: string
+      simulate_health_fail:
+        description: 'Simulate /health failure to test Rollback outcome?'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  # =========================================================================
+  # JOB 1: Security Scans (Gitleaks, Semgrep) & Unit Tests (Pytest)
+  # =========================================================================
+  security-and-test:
+    runs-on: ubuntu-latest
+    outputs:
+      secrets_found: ${{ steps.gitleaks.outputs.secrets_found }}
+      sast_findings: ${{ steps.semgrep.outputs.sast_findings }}
+      tests_passed: ${{ steps.pytest.outputs.tests_passed }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks Secret Scan (Docker)
+        id: gitleaks
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/path" zricethezav/gitleaks:latest \
+            detect --source="/path" --report-format=json --report-path="/path/gitleaks.json" --exit-code=0
+          if [ -s gitleaks.json ]; then
+            COUNT=$(jq 'length' gitleaks.json 2>/dev/null || echo 0)
+          else
+            COUNT=0
+          fi
+          echo "secrets_found=$COUNT" >> "$GITHUB_OUTPUT"
+          if [ "$COUNT" -gt 0 ]; then
+            echo "ERROR: Gitleaks detected $COUNT secret(s)!" >&2
+            exit 1
+          fi
+
+      - name: Semgrep SAST Scan (Docker)
+        id: semgrep
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep \
+            semgrep scan --config=auto --json -o /src/semgrep.json /src || true
+          if [ -s semgrep.json ]; then
+            COUNT=$(jq '.results | length' semgrep.json 2>/dev/null || echo 0)
+          else
+            COUNT=0
+          fi
+          echo "sast_findings=$COUNT" >> "$GITHUB_OUTPUT"
+
+      - name: Run Unit Tests (Pytest in Docker)
+        id: pytest
+        run: |
+          docker build --target test -t fintech-test .
+          docker run --rm fintech-test python -m pytest -q
+          echo "tests_passed=true" >> "$GITHUB_OUTPUT"
+
+  # =========================================================================
+  # JOB 2: Build Docker Image, Extract Immutable SHA-256 & Scan with Trivy
+  # =========================================================================
+  build-and-scan:
+    needs: security-and-test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_sha256: ${{ steps.build.outputs.artifact_sha256 }}
+      trivy_critical: ${{ steps.trivy.outputs.trivy_critical }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build Docker Image & Extract Immutable SHA-256
+        id: build
+        run: |
+          docker build --target runtime -t fintech-ledger:${{ github.sha }} .
+          DIGEST=$(docker image inspect fintech-ledger:${{ github.sha }} --format='{{.Id}}')
+          echo "artifact_sha256=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Artifact Digest: $DIGEST"
+
+      - name: Trivy Container Scan (Docker)
+        id: trivy
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v /tmp:/out \
+            aquasec/trivy:latest image --format json --output /out/trivy.json fintech-ledger:${{ github.sha }} || true
+          if [ -s /tmp/trivy.json ]; then
+            CRIT=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' /tmp/trivy.json 2>/dev/null || echo 0)
+          else
+            CRIT=0
+          fi
+          echo "trivy_critical=$CRIT" >> "$GITHUB_OUTPUT"
+
+  # =========================================================================
+  # JOB 3: Deploy to STAGING (Skipped for Emergency Break-Glass)
+  # =========================================================================
+  deploy-staging:
+    needs: [security-and-test, build-and-scan]
+    if: inputs.change_type != 'emergency'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Request ChangeGate Approval (Staging)
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API_URL: ${{ vars.CHANGEGATE_API_URL }}
+          API_KEY: ${{ secrets.CHANGEGATE_API_KEY }}
+        run: |
+          COMMIT_MSG=$(git log -1 --pretty=%B)
+          # Use GitHub logins for BOTH author & approver so SoD matches accurately (even on merge/squash commits)
+          PR_NUM=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" -q '.[0].number // empty')
+          PR_AUTHOR=$([ -n "$PR_NUM" ] && gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUM" -q '.user.login // empty' || echo "")
+          COMMIT_AUTHOR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" -q '.author.login // empty')
+          AUTHOR=${PR_AUTHOR:-${COMMIT_AUTHOR:-$GITHUB_ACTOR}}
+          APPROVER=$([ -n "$PR_NUM" ] && gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUM/reviews" -q '[.[] | select(.state=="APPROVED")][-1].user.login // empty' || echo "")
+          APPROVED_AT=$([ -n "$PR_NUM" ] && gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUM/reviews" -q '[.[] | select(.state=="APPROVED")][-1].submitted_at // empty' || echo "")
+          if [ -z "$APPROVER" ]; then
+            echo "ERROR: No APPROVED PR review found for $GITHUB_SHA — blocking staging deploy." >&2
+            exit 1
+          fi
+          TICKET=$(echo "$COMMIT_MSG" | grep -oE '[A-Z]+-[0-9]+' | head -n1 || true)
+          RISK=$(echo "$COMMIT_MSG" | grep -oPo 'Risk:\s*\K(low|medium|high|critical)' | head -n1 || echo "low")
+          ROLLBACK=$(echo "$COMMIT_MSG" | grep -oPo 'Rollback:\s*\K.*' | head -n1 || echo "Revert to previous image digest")
+
+          SECRETS_FOUND="${{ needs.security-and-test.outputs.secrets_found }}"
+          SAST_FINDINGS="${{ needs.security-and-test.outputs.sast_findings }}"
+          TRIVY_CRIT="${{ needs.build-and-scan.outputs.trivy_critical }}"
+          TESTS_OK="${{ needs.security-and-test.outputs.tests_passed }}"
+          SAST_OK=$([ "$SAST_FINDINGS" -eq 0 ] && [ "$SECRETS_FOUND" -eq 0 ] && echo true || echo false)
+
+          PAYLOAD=$(jq -n \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg sha "$GITHUB_SHA" \
+            --arg digest "${{ needs.build-and-scan.outputs.artifact_sha256 }}" \
+            --arg author "$AUTHOR" \
+            --arg approver "$APPROVER" \
+            --arg approved_at "$APPROVED_AT" \
+            --arg ticket "$TICKET" \
+            --arg risk "$RISK" \
+            --arg rollback "$ROLLBACK" \
+            --arg run_url "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --argjson secrets "$SECRETS_FOUND" \
+            --argjson sast_count "$SAST_FINDINGS" \
+            --argjson sast_ok "$SAST_OK" \
+            --argjson crit "$TRIVY_CRIT" \
+            --argjson tests_ok "$TESTS_OK" \
+            '{
+              repository: $repo,
+              environment: "staging",
+              commit_sha: $sha,
+              artifact_sha256: $digest,
+              author: $author,
+              approver: $approver,
+              change_type: "normal",
+              ticket_id: (if $ticket == "" then null else $ticket end),
+              risk_level: $risk,
+              rollback_plan: $rollback,
+              approved_via: "github_pr",
+              approval_timestamp_utc: (if $approved_at == "" then null else $approved_at end),
+              security_checks: {
+                sast_passed: $sast_ok,
+                sca_critical_vulns: $crit,
+                secrets_found: $secrets,
+                sast_findings: $sast_count,
+                tests_passed: $tests_ok
+              },
+              pipeline: {
+                ci_provider: "github_actions",
+                workflow_name: "deploy",
+                source_ref: "'"$GITHUB_REF_NAME"'",
+                trigger_event: "'"$GITHUB_EVENT_NAME"'",
+                pipeline_url: $run_url
+              }
+            }')
+
+          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "$API_URL/v1/changes" \
+            -H "X-API-Key: $API_KEY" \
+            -H "Idempotency-Key: ${{ github.run_id }}-staging-${{ github.run_attempt }}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+          echo "ChangeGate Staging Response ($HTTP_CODE): $BODY"
+
+          if [ "$HTTP_CODE" -ne 200 ] && [ "$HTTP_CODE" -ne 201 ]; then
+            echo "Blocked by ChangeGate!" >&2
+            exit 1
+          fi
+
+          CHANGE_ID=$(echo "$BODY" | jq -r '.change_id')
+          echo "change_id=$CHANGE_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy & Smoke Test (Docker)
+        id: deploy
+        run: |
+          docker build --target runtime -t fintech-ledger:${{ github.sha }} .
+          docker rm -f app-staging || true
+          docker run -d --name app-staging -p 8000:8000 fintech-ledger:${{ github.sha }}
+          sleep 3
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/health || echo 000)
+          if [ "$STATUS" -eq 200 ]; then
+            echo "outcome=succeeded" >> "$GITHUB_OUTPUT"
+          else
+            echo "outcome=failed" >> "$GITHUB_OUTPUT"
+          fi
+          docker rm -f app-staging || true
+
+      - name: Report Outcome to ChangeGate
+        if: always() && steps.gate.outputs.change_id != ''
+        env:
+          API_URL: ${{ vars.CHANGEGATE_API_URL }}
+          API_KEY: ${{ secrets.CHANGEGATE_API_KEY }}
+        run: |
+          curl -sf -X PATCH "$API_URL/v1/changes/${{ steps.gate.outputs.change_id }}/outcome" \
+            -H "X-API-Key: $API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"outcome\":\"${{ steps.deploy.outputs.outcome || 'failed' }}\",\"completed_at_utc\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+
+  # =========================================================================
+  # JOB 4: Promote to PRODUCTION (Human Approval + Promotion Chain)
+  # =========================================================================
+  deploy-production:
+    needs: [security-and-test, build-and-scan, deploy-staging]
+    if: always() && needs.build-and-scan.result == 'success' && (needs.deploy-staging.result == 'success' || inputs.change_type == 'emergency')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Request ChangeGate Approval (Production / Promotion Chain)
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API_URL: ${{ vars.CHANGEGATE_API_URL }}
+          API_KEY: ${{ secrets.CHANGEGATE_API_KEY }}
+          EMERGENCY_REASON: ${{ inputs.emergency_reason }}
+        run: |
+          COMMIT_MSG=$(git log -1 --pretty=%B)
+          PR_NUM=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" -q '.[0].number // empty')
+          PR_AUTHOR=$([ -n "$PR_NUM" ] && gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUM" -q '.user.login // empty' || echo "")
+          COMMIT_AUTHOR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" -q '.author.login // empty')
+          AUTHOR=${PR_AUTHOR:-${COMMIT_AUTHOR:-$GITHUB_ACTOR}}
+          APPROVER=$([ -n "$PR_NUM" ] && gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUM/reviews" -q '[.[] | select(.state=="APPROVED")][-1].user.login // empty' || echo "")
+          APPROVED_AT=$([ -n "$PR_NUM" ] && gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUM/reviews" -q '[.[] | select(.state=="APPROVED")][-1].submitted_at // empty' || echo "")
+          CHANGE_TYPE="${{ inputs.change_type || 'normal' }}"
+          if [ -z "$APPROVER" ]; then
+            if [ "$CHANGE_TYPE" = "emergency" ]; then
+              APPROVER="$GITHUB_ACTOR"
+            else
+              echo "ERROR: No APPROVED PR review found for $GITHUB_SHA — blocking production deploy." >&2
+              exit 1
+            fi
+          fi
+          TICKET=$(echo "$COMMIT_MSG" | grep -oE '[A-Z]+-[0-9]+' | head -n1 || true)
+          RISK=$(echo "$COMMIT_MSG" | grep -oPo 'Risk:\s*\K(low|medium|high|critical)' | head -n1 || echo "medium")
+          ROLLBACK=$(echo "$COMMIT_MSG" | grep -oPo 'Rollback:\s*\K.*' | head -n1 || echo "Revert to previous image digest")
+
+          SECRETS_FOUND="${{ needs.security-and-test.outputs.secrets_found }}"
+          SAST_FINDINGS="${{ needs.security-and-test.outputs.sast_findings }}"
+          TRIVY_CRIT="${{ needs.build-and-scan.outputs.trivy_critical }}"
+          TESTS_OK="${{ needs.security-and-test.outputs.tests_passed }}"
+          SAST_OK=$([ "$SAST_FINDINGS" -eq 0 ] && [ "$SECRETS_FOUND" -eq 0 ] && echo true || echo false)
+
+          PAYLOAD=$(jq -n \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg sha "$GITHUB_SHA" \
+            --arg digest "${{ needs.build-and-scan.outputs.artifact_sha256 }}" \
+            --arg author "$AUTHOR" \
+            --arg approver "$APPROVER" \
+            --arg approved_at "$APPROVED_AT" \
+            --arg ctype "$CHANGE_TYPE" \
+            --arg reason "$EMERGENCY_REASON" \
+            --arg ticket "$TICKET" \
+            --arg risk "$RISK" \
+            --arg rollback "$ROLLBACK" \
+            --arg run_url "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --argjson secrets "$SECRETS_FOUND" \
+            --argjson sast_count "$SAST_FINDINGS" \
+            --argjson sast_ok "$SAST_OK" \
+            --argjson crit "$TRIVY_CRIT" \
+            --argjson tests_ok "$TESTS_OK" \
+            '{
+              repository: $repo,
+              environment: "production",
+              commit_sha: $sha,
+              artifact_sha256: $digest,
+              author: $author,
+              approver: $approver,
+              change_type: $ctype,
+              emergency_reason: (if $reason == "" then null else $reason end),
+              ticket_id: (if $ticket == "" then null else $ticket end),
+              risk_level: $risk,
+              rollback_plan: $rollback,
+              approved_via: "github_pr",
+              approval_timestamp_utc: (if $approved_at == "" then null else $approved_at end),
+              security_checks: {
+                sast_passed: $sast_ok,
+                sca_critical_vulns: $crit,
+                secrets_found: $secrets,
+                sast_findings: $sast_count,
+                tests_passed: $tests_ok
+              },
+              pipeline: {
+                ci_provider: "github_actions",
+                workflow_name: "deploy",
+                source_ref: "'"$GITHUB_REF_NAME"'",
+                trigger_event: "'"$GITHUB_EVENT_NAME"'",
+                pipeline_url: $run_url
+              }
+            }')
+
+          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "$API_URL/v1/changes" \
+            -H "X-API-Key: $API_KEY" \
+            -H "Idempotency-Key: ${{ github.run_id }}-prod-${{ github.run_attempt }}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+          echo "ChangeGate Production Response ($HTTP_CODE): $BODY"
+
+          if [ "$HTTP_CODE" -ne 200 ] && [ "$HTTP_CODE" -ne 201 ]; then
+            echo "Blocked by ChangeGate!" >&2
+            exit 1
+          fi
+
+          CHANGE_ID=$(echo "$BODY" | jq -r '.change_id')
+          echo "change_id=$CHANGE_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy & Smoke Test (With Rollback Simulation)
+        id: deploy
+        run: |
+          if [ "${{ inputs.simulate_health_fail }}" = "true" ]; then
+            echo "Simulated /health failure (500) -> Executing rollback..."
+            echo "outcome=rolled_back" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          docker build --target runtime -t fintech-ledger:${{ github.sha }} .
+          docker rm -f app-prod || true
+          docker run -d --name app-prod -p 8000:8000 fintech-ledger:${{ github.sha }}
+          sleep 3
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/health || echo 000)
+          if [ "$STATUS" -eq 200 ]; then
+            echo "outcome=succeeded" >> "$GITHUB_OUTPUT"
+          else
+            echo "outcome=rolled_back" >> "$GITHUB_OUTPUT"
+          fi
+          docker rm -f app-prod || true
+
+      - name: Report Final Outcome to ChangeGate
+        if: always() && steps.gate.outputs.change_id != ''
+        env:
+          API_URL: ${{ vars.CHANGEGATE_API_URL }}
+          API_KEY: ${{ secrets.CHANGEGATE_API_KEY }}
+        run: |
+          curl -sf -X PATCH "$API_URL/v1/changes/${{ steps.gate.outputs.change_id }}/outcome" \
+            -H "X-API-Key: $API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"outcome\":\"${{ steps.deploy.outputs.outcome || 'failed' }}\",\"completed_at_utc\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"

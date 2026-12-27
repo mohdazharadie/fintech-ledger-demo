@@ -1,0 +1,9 @@
+services:
+  fintech-ledger:
+    build:
+      context: .
+      target: runtime
+    container_name: fintech-ledger-demo
+    ports:
+      - "127.0.0.1:8010:8000"
+    restart: unless-stopped
