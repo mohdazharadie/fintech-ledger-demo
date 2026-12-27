@@ -83,6 +83,18 @@ def list_accounts() -> dict:
     }
 
 
+@app.get("/accounts/summary")
+def accounts_summary() -> dict:
+    total_balance = sum((acc["balance"] for acc in ACCOUNTS.values()), Decimal("0.00"))
+    return {
+        "total_accounts": len(ACCOUNTS),
+        "active_accounts": sum(1 for acc in ACCOUNTS.values() if acc["status"] == "active"),
+        "currency": "MYR",
+        "total_balance": str(total_balance),
+        "as_of_utc": _utc_now(),
+    }
+
+
 @app.get("/accounts/{account_id}")
 def get_account(account_id: str) -> dict:
     acc = ACCOUNTS.get(account_id)

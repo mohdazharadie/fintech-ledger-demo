@@ -27,6 +27,10 @@ def test_accounts_list_and_get():
     r = client.get("/accounts")
     assert r.status_code == 200
     assert len(r.json()["data"]) >= 4
+    s = client.get("/accounts/summary")
+    assert s.status_code == 200
+    assert s.json()["total_accounts"] == len(r.json()["data"])
+    assert s.json()["currency"] == "MYR"
     r2 = client.get("/accounts/acc_merchant_01")
     assert r2.status_code == 200
     assert r2.json()["currency"] == "MYR"
