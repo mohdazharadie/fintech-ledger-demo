@@ -149,8 +149,10 @@ jobs:
             exit 1
           fi
           TICKET=$(echo "$COMMIT_MSG" | grep -oE '[A-Z]+-[0-9]+' | head -n1 || true)
-          RISK=$(echo "$COMMIT_MSG" | grep -oPo 'Risk:\s*\K(low|medium|high|critical)' | head -n1 || echo "low")
-          ROLLBACK=$(echo "$COMMIT_MSG" | grep -oPo 'Rollback:\s*\K.*' | head -n1 || echo "Revert to previous image digest")
+          RISK=$(echo "$COMMIT_MSG" | grep -oPo 'Risk:\s*\K(low|medium|high|critical)' | head -n1 || true)
+          RISK=${RISK:-low}
+          ROLLBACK=$(echo "$COMMIT_MSG" | grep -oPo 'Rollback:\s*\K.*' | head -n1 || true)
+          ROLLBACK=${ROLLBACK:-Revert to previous image digest}
 
           SECRETS_FOUND="${{ needs.security-and-test.outputs.secrets_found }}"
           SAST_FINDINGS="${{ needs.security-and-test.outputs.sast_findings }}"
@@ -286,8 +288,10 @@ jobs:
             fi
           fi
           TICKET=$(echo "$COMMIT_MSG" | grep -oE '[A-Z]+-[0-9]+' | head -n1 || true)
-          RISK=$(echo "$COMMIT_MSG" | grep -oPo 'Risk:\s*\K(low|medium|high|critical)' | head -n1 || echo "medium")
-          ROLLBACK=$(echo "$COMMIT_MSG" | grep -oPo 'Rollback:\s*\K.*' | head -n1 || echo "Revert to previous image digest")
+          RISK=$(echo "$COMMIT_MSG" | grep -oPo 'Risk:\s*\K(low|medium|high|critical)' | head -n1 || true)
+          RISK=${RISK:-medium}
+          ROLLBACK=$(echo "$COMMIT_MSG" | grep -oPo 'Rollback:\s*\K.*' | head -n1 || true)
+          ROLLBACK=${ROLLBACK:-Revert to previous image digest}
 
           SECRETS_FOUND="${{ needs.security-and-test.outputs.secrets_found }}"
           SAST_FINDINGS="${{ needs.security-and-test.outputs.sast_findings }}"
